@@ -1,0 +1,73 @@
+﻿# Verification driver for hostproto.tg - hand-computed-per-spec byte checks.
+# Run with: tigr run test_hostproto.tg
+#
+# All expected values below are computed by hand against the real ADB
+# host: protocol spec (length-prefix = 4 lowercase hex ASCII digits of the
+# command string's BYTE length), cross-checked against DaoMaiViewPhone's
+# own adb.rs construction code (`format!("{:04x}{req}", req.len())`), not
+# invented. See the task report for the full by-hand byte counts.
+
+from hostproto import host_request_frame, is_okay_status, is_fail_status, hex4_len_of, payload_text_of, adb_version_of
+
+all_ok = True
+
+def bool_str(b: bool) -> str:
+    if b:
+        return "True"
+    return "False"
+
+def check(name: str, got: str, want: str) -> bool:
+    ok = got == want
+    if ok:
+        print("PASS " + name + ": " + got)
+    else:
+        print("FAIL " + name + ": got=" + got + " want=" + want)
+    return ok
+
+# "host:version" is 12 ASCII bytes: h,o,s,t,:,v,e,r,s,i,o,n (counted by
+# hand). 12 decimal = 0x0c -> 4-hex-digit prefix "000c".
+# NOTE: the task brief's own example string ("0005host:version") is WRONG -
+# 5 != 12. This mismatch is flagged deliberately as the rigor check the task
+# asked for, not silently "corrected" without comment.
+f1 = host_request_frame("host:version")
+all_ok = check("host_version_frame", f1, "000chost:version") and all_ok
+all_ok = check("host_version_frame_len", str(len(f1)), str(4 + 12)) and all_ok
+
+# "host:devices-l" is 14 ASCII bytes: h,o,s,t,:,d,e,v,i,c,e,s,-,l.
+# 14 decimal = 0x0e -> "000e".
+f2 = host_request_frame("host:devices-l")
+all_ok = check("host_devices_l_frame", f2, "000ehost:devices-l") and all_ok
+
+# "host:kill" is 9 ASCII bytes: h,o,s,t,:,k,i,l,l. 9 decimal = 0x09 -> "0009".
+f3 = host_request_frame("host:kill")
+all_ok = check("host_kill_frame", f3, "0009host:kill") and all_ok
+
+# --- response parsing: hand-built fake OKAY reply for host:version --------
+# Real adb's host:version reply payload is itself ASCII hex text of the
+# protocol version integer. Using 0x29 (a plausible real adb version,
+# decimal 41) as the test value: payload text = "0029" (4 ASCII chars, so
+# its own length prefix is hex4(4) = "0004").
+fake_ok_version = "OKAY" + "0004" + "0029"
+status1 = fake_ok_version[0:4]
+all_ok = check("version_reply_status", status1, "OKAY") and all_ok
+rest1 = fake_ok_version[4:]
+plen1 = hex4_len_of(rest1)
+all_ok = check("version_reply_len", str(plen1), str(4)) and all_ok
+payload1 = payload_text_of(rest1)
+all_ok = check("version_reply_payload", payload1, "0029") and all_ok
+ver = adb_version_of(payload1)
+all_ok = check("version_reply_int", str(ver), str(41)) and all_ok
+
+# --- response parsing: hand-built fake FAIL reply --------------------------
+# Error message chosen: "no such device" = 14 ASCII bytes (hand-counted:
+# n,o,space,s,u,c,h,space,d,e,v,i,c,e). 14 = 0x0e -> "000e".
+fake_fail = "FAIL" + "000e" + "no such device"
+status2 = fake_fail[0:4]
+all_ok = check("fail_reply_status", status2, "FAIL") and all_ok
+rest2 = fake_fail[4:]
+all_ok = check("fail_reply_len", str(hex4_len_of(rest2)), str(14)) and all_ok
+all_ok = check("fail_reply_text", payload_text_of(rest2), "no such device") and all_ok
+all_ok = check("is_okay_status_true", bool_str(is_okay_status("OKAY")), "True") and all_ok
+all_ok = check("is_fail_status_true", bool_str(is_fail_status("FAIL")), "True") and all_ok
+
+print("ALL_OK: " + bool_str(all_ok))

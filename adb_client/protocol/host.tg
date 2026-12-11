@@ -1,0 +1,68 @@
+# Pure-Tigr port of the ADB `host:` text-command protocol framing, from
+# DaoMaiViewPhone's E:\github\DaoMaiViewPhone\app\core\src\adb.rs
+# (`Adb::request()` / `read_hex_str()`, lines ~412-434 and ~981-988).
+#
+# Wire format (ASCII only, confirmed against the real AOSP SERVICES.TXT spec
+# and against adb.rs's own construction code):
+#   request:  <4 lowercase hex ASCII digits = byte length of cmd><cmd text>
+#   response: 4 status bytes "OKAY" or "FAIL"
+#             "FAIL" is always followed by <hex4 len><ASCII error text>
+#             "OKAY" is followed by <hex4 len><ASCII text> ONLY for services
+#             that echo data back (host:version, host:devices-l, ...) - some
+#             host: services (host:connect:, host:kill, host:transport:...)
+#             have no further payload after OKAY at all.
+#
+# Because every byte this protocol ever carries is ASCII (0x00-0x7F), this
+# is the one layer where a plain Tigr `str` IS the correct wire
+# representation - no hex-byte-string step needed, and `net.send`/`net.recv`
+# transmit it byte-exact (see bytesutil.tg's header comment and
+# live_host_listener.tg/live_host_client.tg for a real, live TCP proof).
+
+from bytesutil import hex4_of_int, int_of_hex_text
+
+def host_request_frame(cmd: str) -> str:
+    """Build the exact wire bytes (as an ASCII str, ready for `net.send`)
+    for a `host:` command. `len(cmd)` is used directly as the byte count,
+    which is only valid because every real `host:` command string used by
+    this client (host:version, host:devices-l, host:connect:<addr>, the
+    custom host:daomai-* services, ...) is itself pure ASCII - documented
+    assumption, matches adb.rs's own `req.len()` (a Rust byte length)."""
+    return hex4_of_int(len(cmd)) + cmd
+
+STATUS_OKAY: str = "OKAY"
+STATUS_FAIL: str = "FAIL"
+
+def is_okay_status(status4: str) -> bool:
+    return status4 == STATUS_OKAY
+
+def is_fail_status(status4: str) -> bool:
+    return status4 == STATUS_FAIL
+
+def hex4_len_of(reply_after_status: str) -> int:
+    """First 4 chars of whatever followed the OKAY/FAIL status are the
+    hex-ASCII length prefix of the following text payload."""
+    return int_of_hex_text(reply_after_status[0:4])
+
+def payload_text_of(reply_after_status: str) -> str:
+    """The ASCII text payload itself, using the length this same string's
+    own first 4 chars declare."""
+    n = hex4_len_of(reply_after_status)
+    return reply_after_status[4:4 + n]
+
+def request_cmd_len(frame: str) -> int:
+    """Parse the 4-hex-digit length prefix off an incoming request frame
+    (the server side's own job - symmetric with host_request_frame, used by
+    live_host_listener.tg's fake responder)."""
+    return int_of_hex_text(frame[0:4])
+
+def request_cmd_text(frame: str) -> str:
+    """The command text itself, using the length this same frame's own
+    first 4 chars declare."""
+    n = request_cmd_len(frame)
+    return frame[4:4 + n]
+
+def adb_version_of(version_reply_payload: str) -> int:
+    """`host:version`'s payload is itself hex ASCII text of the protocol
+    version number (e.g. "0029" -> 41), matching adb.rs's
+    `u32::from_str_radix(v.trim(), 16)`."""
+    return int_of_hex_text(version_reply_payload)

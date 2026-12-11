@@ -1,0 +1,157 @@
+# Shared low-level byte/hex helpers for the pure-Tigr ADB host-protocol port.
+#
+# Ported-in (byte-for-byte, same convention) from the already-verified
+# `tigr-binformat` crate's hex-byte-string workaround (see
+# ../tigr-binformat/binformat.tg) rather than reinventing it: gap #9 in
+# KNOWN_COMPILER_GAPS.md documents that Tigr's native `bytes` type round-trips
+# through a lossy-UTF-8 Rust `String` internally, so raw binary data (varint
+# continuation bits, arbitrary payload bytes, binary length fields) is
+# represented here as a lowercase hex-encoded `str` instead - hex digit
+# characters are plain ASCII and never hit the lossy path.
+#
+# IMPORTANT ADDITIONAL FINDING (new, not previously documented - see this
+# port's own KNOWN_COMPILER_GAPS.md addition): `net.send`/`net.recv` ALSO
+# round-trip through UTF-8 str<->bytes conversion at the socket boundary
+# (confirmed by reading crates/tigr_eval/src/lib.rs's NetMethodKind::Send/Recv
+# arms, and independently reproduced with a live two-process TCP probe - see
+# live_host_listener.tg/live_host_client.tg and the port report). This means
+# a hex-encoded `str` CANNOT be sent as-is to `net.send` and expected to put
+# the represented raw bytes on the wire - `net.send` would instead transmit
+# the ASCII hex *characters themselves*. The functions in this file produce
+# hex-byte-strings for OFFLINE framing construction/verification (matching
+# the task's byte-exactness requirement); a real socket caller for the
+# shell v2 / sync layers would need a true raw-byte-array send/recv primitive
+# that does not exist in Tigr today (see KNOWN_COMPILER_GAPS.md gap #24).
+# The host: text protocol is the one layer that IS fully wire-safe to send
+# via `net.send` as a plain `str` as-is (no hex step needed) because every
+# byte it ever carries is in the ASCII range 0x00-0x7F, where Tigr's
+# str->UTF-8 encoding is a lossless 1-byte-per-char identity mapping - see
+# hostproto.tg and the live_host_* demo.
+
+# IMPORT HYGIENE (2026-12-02): this file used to define its own byte_to_hex,
+# hex_byte_len, utf8_encode_codepoint_hex and str_to_hex. Their names
+# collided with tigr-bytesutil's canonical hexcodec.tg/strbytes.tg as soon
+# as tigr-adb was imported into one program with any other library (E0907),
+# and they were behavior-identical for byte values 0..255, so they now come
+# from tigr-bytesutil through TIGR_PATH (import them from `hexcodec` /
+# `strbytes`, not from this module). The DECODE side below stays local and
+# is prefixed `adb_`: unlike the canonical decoder it accepts uppercase hex
+# digits, and it reads hex text that callers (and real adb peers) supply.
+
+from hexcodec import byte_to_hex, hex_byte_len
+from strbytes import str_to_hex
+
+_adb_hex_digits: str = "0123456789abcdef"
+
+def adb_hex_digit_value(ch: str) -> int:
+    """Decode a single hex character into its 0..15 value."""
+    c = ord(ch)
+    if c >= ord("0") and c <= ord("9"):
+        return c - ord("0")
+    if c >= ord("a") and c <= ord("f"):
+        return c - ord("a") + 10
+    return c - ord("A") + 10
+
+def adb_hex_byte_at(hex_str: str, pos: int) -> int:
+    """Decode the byte encoded by the two hex characters at hex_str[pos:pos+2]
+    (pos is a HEX-CHARACTER offset, i.e. 2x the byte offset)."""
+    hi = adb_hex_digit_value(hex_str[pos])
+    lo = adb_hex_digit_value(hex_str[pos + 1])
+    return (hi << 4) | lo
+
+
+# ---------------------------------------------------------------------------
+# UTF-8 encode/decode for str <-> hex-byte-string (same as tigr-binformat's
+# str_to_hex/adb_hex_to_str - needed here for ASCII text arguments embedded in
+# binary frames, e.g. a sync `path` or a shell command string).
+# ---------------------------------------------------------------------------
+
+
+def adb_hex_to_str(hex_str: str) -> str:
+    """Decode a hex-byte-string of UTF-8 bytes back into a Tigr str."""
+    out = ""
+    i = 0
+    n = hex_byte_len(hex_str)
+    while i < n:
+        b0 = adb_hex_byte_at(hex_str, i * 2)
+        if b0 < 0x80:
+            out = out + chr(b0)
+            i = i + 1
+        elif (b0 & 0xE0) == 0xC0:
+            b1 = adb_hex_byte_at(hex_str, (i + 1) * 2)
+            cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+            out = out + chr(cp)
+            i = i + 2
+        elif (b0 & 0xF0) == 0xE0:
+            b1 = adb_hex_byte_at(hex_str, (i + 1) * 2)
+            b2 = adb_hex_byte_at(hex_str, (i + 2) * 2)
+            cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+            out = out + chr(cp)
+            i = i + 3
+        else:
+            b1 = adb_hex_byte_at(hex_str, (i + 1) * 2)
+            b2 = adb_hex_byte_at(hex_str, (i + 2) * 2)
+            b3 = adb_hex_byte_at(hex_str, (i + 3) * 2)
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+            out = out + chr(cp)
+            i = i + 4
+    return out
+
+# ---------------------------------------------------------------------------
+# NEW helpers needed specifically for the ADB wire formats (not present in
+# tigr-binformat, which only ever needed protobuf varints): fixed-width
+# 4-hex-ASCII-digit lengths (the `host:` protocol) and 4-byte little-endian
+# u32 fields (shell v2 packet headers, sync headers).
+# ---------------------------------------------------------------------------
+
+def hex4_of_int(n: int) -> str:
+    """Encode `n` (0..0xffff) as exactly 4 lowercase ASCII hex digits - the
+    `host:` protocol's own length-prefix format (e.g. 12 -> "000c").
+    Matches the real client's own construction, confirmed by reading
+    DaoMaiViewPhone's adb.rs line 414: `format!("{:04x}{req}", req.len())`."""
+    d0 = _adb_hex_digits[(n >> 12) & 0xf]
+    d1 = _adb_hex_digits[(n >> 8) & 0xf]
+    d2 = _adb_hex_digits[(n >> 4) & 0xf]
+    d3 = _adb_hex_digits[n & 0xf]
+    return d0 + d1 + d2 + d3
+
+def int_of_hex_text(s: str) -> int:
+    """Decode a (variable-length) string of hex ASCII digits into an int.
+    Used both for the host: protocol's 4-digit length prefixes and for
+    `host:version`'s hex-text payload (e.g. "0029" -> 41)."""
+    v = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        v = (v << 4) | adb_hex_digit_value(s[i])
+        i = i + 1
+    return v
+
+POW2_32: int = 4294967296
+
+def u32_le_hex(n: int) -> str:
+    """Encode `n` (0..0xffffffff) as a 4-byte little-endian hex-byte-string -
+    the field format used throughout shell v2 packet headers and the sync
+    sub-protocol's length/mode/size/mtime fields."""
+    b0 = n & 0xff
+    b1 = (n >> 8) & 0xff
+    b2 = (n >> 16) & 0xff
+    b3 = (n >> 24) & 0xff
+    return byte_to_hex(b0) + byte_to_hex(b1) + byte_to_hex(b2) + byte_to_hex(b3)
+
+def u32_le_at(hex_str: str, byte_pos: int) -> int:
+    """Decode a 4-byte little-endian u32 field starting at raw byte offset
+    `byte_pos` (NOT a hex-character offset - this function does the x2 for
+    you, unlike adb_hex_byte_at)."""
+    p = byte_pos * 2
+    b0 = adb_hex_byte_at(hex_str, p)
+    b1 = adb_hex_byte_at(hex_str, p + 2)
+    b2 = adb_hex_byte_at(hex_str, p + 4)
+    b3 = adb_hex_byte_at(hex_str, p + 6)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+def hex_slice(hex_str: str, byte_start: int, byte_len: int) -> str:
+    """Hex-substring covering raw bytes [byte_start, byte_start+byte_len)."""
+    c0 = byte_start * 2
+    c1 = c0 + byte_len * 2
+    return hex_str[c0:c1]

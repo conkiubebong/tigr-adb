@@ -1,0 +1,149 @@
+# Pure-Tigr port of the ADB `sync:` file-transfer sub-protocol framing, from
+# DaoMaiViewPhone's adb.rs `Sync` (lines ~1029-1123), cross-checked against
+# AOSP's SYNC.TXT spec.
+#
+# Two DISTINCT frame shapes exist in this sub-protocol - getting this
+# distinction right is the crux of the task's "byte-exact, not just
+# plausible" requirement:
+#
+#  (1) GENERIC frame (request args, DATA chunks, the final OKAY/FAIL/DONE
+#      status read via `read_id_len`): 4-byte ASCII id | u32LE length |
+#      that many bytes of arg/payload.
+#        STAT request:  "STAT" + u32LE(len(path)) + path bytes
+#        SEND request:  "SEND" + u32LE(len(arg))  + "<path>,<mode>" bytes
+#        RECV request:  "RECV" + u32LE(len(path)) + path bytes
+#        DATA chunk:    "DATA" + u32LE(chunk_len)  + chunk bytes
+#        OKAY/FAIL/DONE as REPLIES during push/pull are read generically as
+#        (id, length) via read_id_len - FAIL's "length" is a real byte count
+#        (of the following error text); OKAY/DONE-as-reply have no further
+#        payload (length is read but unused/zero).
+#
+#  (2) STAT's OWN REPLY is NOT a generic frame - it is a fixed 16-byte
+#      layout with NO length field at all: "STAT" + mode(u32LE) +
+#      size(u32LE) + mtime(u32LE), confirmed directly from adb.rs:
+#        `let mut h = [0u8; 16]; ... let u = |i| u32::from_le_bytes(...);
+#         Ok((u(4), u(8), u(12)))`
+#      Treating this as a generic (id,len,payload) frame would be WRONG -
+#      there is no length field here, "mode"'s first 4 bytes sit exactly
+#      where a generic frame's length field would be. This file keeps the
+#      two shapes in clearly separate functions so that distinction can't
+#      get silently blurred.
+#
+#  (3) The outgoing DONE frame sent by `push()` is ALSO a special case: it
+#      reuses the id+4-byte-field shape, but that second 4-byte field holds
+#      the literal mtime value directly, NOT a byte-count-of-what-follows
+#      (there is no payload after it at all): `m.extend(b"DONE");
+#      m.extend(&mtime.to_le_bytes())`. Documented separately below so it
+#      isn't confused with a generic length-prefixed frame either.
+#
+# Same binary-data convention as shellv2.tg: path/payload bytes are arbitrary
+# here (a path could contain non-ASCII; file content is always arbitrary
+# binary), so this module works in the hex-byte-string domain. A caller
+# converts hex <-> list[int] at the socket boundary and uses the byte-exact
+# net.send_bytes / net.recv_bytes.
+#
+# Verification:
+#  - offline: hand-constructed-bytes unit tests in test_syncproto.tg
+#  - live, Tigr to Tigr: live_sync_server.tg / live_sync_client.tg send a
+#    STAT reply + two DATA chunks (all 256 byte values) + DONE over a real
+#    TCP socket and check every field and payload byte
+#  - live, real adb server: real_adb_sync_probe.tg (read-only STAT and RECV
+#    against a real device through adb.exe on 127.0.0.1:5037)
+# See README.md for the observed output.
+
+from bytesutil import str_to_hex, adb_hex_to_str, hex_byte_len, u32_le_hex, u32_le_at, hex_slice
+
+SYNC_GENERIC_HEADER_LEN: int = 8
+SYNC_STAT_REPLY_LEN: int = 16
+
+ID_STAT: str = "STAT"
+ID_SEND: str = "SEND"
+ID_RECV: str = "RECV"
+ID_DATA: str = "DATA"
+ID_DONE: str = "DONE"
+ID_OKAY: str = "OKAY"
+ID_FAIL: str = "FAIL"
+
+# --- (1) generic frame construction ----------------------------------------
+
+def generic_frame_hex(id4: str, arg_hex: str) -> str:
+    """`id4` must be exactly 4 ASCII characters (STAT/SEND/RECV/DATA/...).
+    Builds: id (4 ASCII bytes, hex-encoded) + u32LE(len(arg)) + arg bytes."""
+    arg_len = hex_byte_len(arg_hex)
+    return str_to_hex(id4) + u32_le_hex(arg_len) + arg_hex
+
+def stat_request_hex(path: str) -> str:
+    return generic_frame_hex(ID_STAT, str_to_hex(path))
+
+def send_request_hex(path: str, mode: int) -> str:
+    """adb.rs: `send_req(b"SEND", format!("{path},{mode}").as_bytes())`."""
+    arg = path + "," + str(mode)
+    return generic_frame_hex(ID_SEND, str_to_hex(arg))
+
+def recv_request_hex(path: str) -> str:
+    return generic_frame_hex(ID_RECV, str_to_hex(path))
+
+def data_chunk_hex(payload_hex: str) -> str:
+    return generic_frame_hex(ID_DATA, payload_hex)
+
+# --- generic frame parsing (used for DATA chunks and the OKAY/FAIL/DONE
+#     reply status read via read_id_len) -------------------------------
+
+def generic_id_at(hex_str: str, byte_pos: int) -> str:
+    return adb_hex_to_str(hex_slice(hex_str, byte_pos, 4))
+
+def generic_len_at(hex_str: str, byte_pos: int) -> int:
+    return u32_le_at(hex_str, byte_pos + 4)
+
+def generic_payload_hex_at(hex_str: str, byte_pos: int) -> str:
+    n = generic_len_at(hex_str, byte_pos)
+    return hex_slice(hex_str, byte_pos + SYNC_GENERIC_HEADER_LEN, n)
+
+def generic_total_len_at(hex_str: str, byte_pos: int) -> int:
+    return SYNC_GENERIC_HEADER_LEN + generic_len_at(hex_str, byte_pos)
+
+def generic_fail_text_at(hex_str: str, byte_pos: int) -> str:
+    """Decode a FAIL frame's error-text payload as a str."""
+    return adb_hex_to_str(generic_payload_hex_at(hex_str, byte_pos))
+
+# --- (2) STAT's own fixed 16-byte reply (NOT a generic frame) --------------
+
+def stat_reply_id_at(hex_str: str, byte_pos: int) -> str:
+    return adb_hex_to_str(hex_slice(hex_str, byte_pos, 4))
+
+def stat_reply_mode_at(hex_str: str, byte_pos: int) -> int:
+    return u32_le_at(hex_str, byte_pos + 4)
+
+def stat_reply_size_at(hex_str: str, byte_pos: int) -> int:
+    return u32_le_at(hex_str, byte_pos + 8)
+
+def stat_reply_mtime_at(hex_str: str, byte_pos: int) -> int:
+    return u32_le_at(hex_str, byte_pos + 12)
+
+def stat_reply_exists(hex_str: str, byte_pos: int) -> bool:
+    """mode 0 = file does not exist, matching adb.rs's own doc comment
+    `/// (mode, size, mtime); mode 0 = khong ton tai`."""
+    return stat_reply_mode_at(hex_str, byte_pos) != 0
+
+# --- (3) the push-side DONE frame (id + raw mtime, no length semantics) ----
+
+def done_frame_hex(mtime: int) -> str:
+    """adb.rs: `m.extend(b"DONE"); m.extend(&mtime.to_le_bytes())` - the
+    second field is the literal mtime, not a byte count. Deliberately NOT
+    built via generic_frame_hex to avoid implying it has payload-length
+    semantics."""
+    return str_to_hex(ID_DONE) + u32_le_hex(mtime)
+
+# --- push()/pull() reply dispatch helpers (built on the generic frame) -----
+
+def is_okay_id(id4: str) -> bool:
+    return id4 == ID_OKAY
+
+def is_fail_id(id4: str) -> bool:
+    return id4 == ID_FAIL
+
+def is_data_id(id4: str) -> bool:
+    return id4 == ID_DATA
+
+def is_done_id(id4: str) -> bool:
+    return id4 == ID_DONE

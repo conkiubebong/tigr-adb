@@ -1,0 +1,25 @@
+{
+  "name": "tigr-adb",
+  "description": "Encode ADB host, shell and sync protocol messages.",
+  "latest": "v0.1.6",
+  "versions": {
+    "v0.1.6": {
+      "date": "2026-12-11",
+      "url": "https://github.com/conkiubebong/tigr-adb/releases/download/v0.1.6/tigr-adb-v0.1.6.zip",
+      "dependencies": {
+        "tigr-bytesutil": "v0.1.5"
+      },
+      "sha256": "1bbaeb302dfb70738d3e797dd5dab600c6f3c54f212ffd2c145a4877f305a69c"
+    }
+  },
+  "imports": [
+    "bytesutil",
+    "hostproto",
+    "shellv2",
+    "syncproto"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
+}

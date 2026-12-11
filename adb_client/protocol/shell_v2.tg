@@ -1,0 +1,100 @@
+# Pure-Tigr port of ADB "shell protocol v2" (`shell,v2,raw:<cmd>`) tagged
+# packet framing, from DaoMaiViewPhone's adb.rs `ShellPacket`/`ShellV2`
+# (lines ~990-1026), cross-checked against AOSP's own
+# packages/modules/adb/shell_protocol.h id values.
+#
+# Wire format of one packet: 1 byte id | 4-byte little-endian u32 length |
+# that many bytes of payload.
+#
+#   id 0 = stdin   (client -> device; not read by adb.rs, but part of the
+#                   real protocol and needed to construct outgoing packets)
+#   id 1 = stdout  (device -> client)
+#   id 2 = stderr  (device -> client)
+#   id 3 = exit    (device -> client; 1-byte payload = exit code)
+#   id 4 = close-stdin (client -> device)
+#   id 5 = window-size-change (client -> device, for a pty)
+#
+# BINARY-DATA CAVEAT: payload bytes here are arbitrary (real stdout/stderr
+# of a remote shell command can contain any byte 0x00-0xFF), and the u32 LE
+# length field's low byte can likewise be any value - this is NOT an
+# ASCII-safe protocol like hostproto.tg. The functions below operate on a
+# hex-byte-string (tg convention). For the wire, convert hex to list[int]
+# and use net.send_bytes / net.recv_bytes (byte-exact, gap #35 resolved).
+# Verified offline by test_shellv2.tg and over a live TCP socket by
+# live_shellv2_server.tg / live_shellv2_client.tg; see README.md.
+
+from bytesutil import byte_to_hex, u32_le_hex, u32_le_at, adb_hex_byte_at, hex_byte_len, hex_slice
+
+SHELL_ID_STDIN: int = 0
+SHELL_ID_STDOUT: int = 1
+SHELL_ID_STDERR: int = 2
+SHELL_ID_EXIT: int = 3
+SHELL_ID_CLOSE_STDIN: int = 4
+SHELL_ID_WINDOW_SIZE_CHANGE: int = 5
+SHELL_ID_INVALID: int = 255
+
+SHELL_HEADER_LEN: int = 5
+
+def construct_packet_hex(tag: int, payload_hex: str) -> str:
+    """Build one packet's wire bytes (hex-encoded): id | u32LE(len) | payload."""
+    plen = hex_byte_len(payload_hex)
+    return byte_to_hex(tag) + u32_le_hex(plen) + payload_hex
+
+def construct_stdout_packet_hex(payload_hex: str) -> str:
+    return construct_packet_hex(SHELL_ID_STDOUT, payload_hex)
+
+def construct_stderr_packet_hex(payload_hex: str) -> str:
+    return construct_packet_hex(SHELL_ID_STDERR, payload_hex)
+
+def construct_exit_packet_hex(exit_code: int) -> str:
+    """Exit packets carry exactly one payload byte: the exit code (0..255,
+    matching adb.rs's own `b.first().copied().unwrap_or(255) as i32`)."""
+    return construct_packet_hex(SHELL_ID_EXIT, byte_to_hex(exit_code & 0xff))
+
+def construct_stdin_packet_hex(payload_hex: str) -> str:
+    """Outgoing direction (not exercised by adb.rs, which never writes
+    stdin, but part of the real protocol and requested by the port task)."""
+    return construct_packet_hex(SHELL_ID_STDIN, payload_hex)
+
+def construct_close_stdin_packet_hex() -> str:
+    return construct_packet_hex(SHELL_ID_CLOSE_STDIN, "")
+
+def packet_tag_at(hex_str: str, byte_pos: int) -> int:
+    """The 1-byte id field of the packet starting at raw byte offset `byte_pos`."""
+    return adb_hex_byte_at(hex_str, byte_pos * 2)
+
+def packet_payload_len_at(hex_str: str, byte_pos: int) -> int:
+    """The packet's declared payload length (bytes 1..5, little-endian)."""
+    return u32_le_at(hex_str, byte_pos + 1)
+
+def packet_total_len_at(hex_str: str, byte_pos: int) -> int:
+    """Header (5 bytes) + payload length - i.e. how far to advance to reach
+    the NEXT packet in a stream."""
+    return SHELL_HEADER_LEN + packet_payload_len_at(hex_str, byte_pos)
+
+def packet_payload_hex_at(hex_str: str, byte_pos: int) -> str:
+    plen = packet_payload_len_at(hex_str, byte_pos)
+    return hex_slice(hex_str, byte_pos + SHELL_HEADER_LEN, plen)
+
+def packet_exit_code_at(hex_str: str, byte_pos: int) -> int:
+    """Decode an id==3 (exit) packet's 1-byte payload as the Rust client
+    does: first payload byte, or 255 if the payload is empty."""
+    plen = packet_payload_len_at(hex_str, byte_pos)
+    if plen == 0:
+        return 255
+    return adb_hex_byte_at(hex_str, (byte_pos + SHELL_HEADER_LEN) * 2)
+
+def stream_is_well_formed(hex_str: str) -> bool:
+    """Bounds-check an entire concatenated packet stream (used to validate
+    a hand-constructed multi-packet test fixture, and would guard a real
+    streaming reader against a truncated/malformed read)."""
+    total = hex_byte_len(hex_str)
+    pos = 0
+    while pos < total:
+        if pos + SHELL_HEADER_LEN > total:
+            return False
+        plen = packet_payload_len_at(hex_str, pos)
+        pos = pos + SHELL_HEADER_LEN + plen
+        if pos > total:
+            return False
+    return pos == total
