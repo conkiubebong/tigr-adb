@@ -1,5 +1,20 @@
 # Module map
 
+## Capabilities
+
+Install `tigr-adb` with `daomai install tigr-adb`. Public imports are `hostproto`, `shellv2`, `syncproto` and `bytesutil`. The distribution depends on `tigr-bytesutil` v0.1.5. Release verification covers Windows x64 and Linux x64.
+
+| Task | Public API | Source |
+| --- | --- | --- |
+| Build a length-prefixed host request and interpret status, length and version replies | `hostproto.host_request_frame`, `is_okay_status`, `hex4_len_of`, `adb_version_of` | `adb_client/protocol/host.tg` |
+| Frame or parse separate shell streams and exit status | `shellv2.construct_packet_hex`, `packet_tag_at`, `packet_exit_code_at`, `stream_is_well_formed` | `adb_client/protocol/shell_v2.tg` |
+| Build sync request and transfer frames, and read metadata or failure replies | `syncproto.stat_request_hex`, `send_request_hex`, `recv_request_hex`, `data_chunk_hex`, `stat_reply_size_at`, `generic_fail_text_at` | `adb_client/protocol/sync.tg` |
+| Convert hex, ASCII length fields and little-endian values used in frames | `bytesutil.hex4_of_int`, `adb_hex_to_str`, `u32_le_at`, `u32_le_hex` | `adb_client/wire/bytes.tg` |
+
+The module handles in-memory protocol frames. The application supplies the transport and complete input; binary helper offsets count raw bytes.
+
+See the [consumer example](README.md#import).
+
 Generated from the current .tg source tree for **tigr-adb**.
 
 - Distribution/import identifiers: `bytesutil, hostproto, shellv2, syncproto`
